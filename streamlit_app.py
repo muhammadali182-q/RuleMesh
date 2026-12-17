@@ -42,8 +42,9 @@ from langgraph.types import Command
 
 from graph.workflow import build_graph
 from graph.state import initial_state, StudyRoadmap, QuizResult, QuizQuestion
+from llm.client import message_text
 from observability.langfuse_setup import get_langfuse_config, flush_langfuse
-from agents.quiz_generator import generate_questions, grade_answer
+from agents.quiz_generator import GradingUnavailableError, generate_questions, grade_answer
 
 
 # ── Build a UI-specific graph with interrupt_before=["quiz_generator"] ────────
@@ -138,8 +139,10 @@ def extract_explanation(messages: list) -> str:
     """
     from langchain_core.messages import AIMessage
     for msg in reversed(messages):
-        if isinstance(msg, AIMessage) and msg.content and not getattr(msg, "tool_calls", None):
-            return msg.content
+        if isinstance(msg, AIMessage) and not msg.tool_calls:
+            text = message_text(msg)
+            if text.strip():
+                return text
     return ""
 
 
@@ -150,13 +153,15 @@ def extract_coaching(messages: list) -> str:
     Contract:
         Preconditions: messages is a list of messages.
         Postconditions: messages is unchanged.
-        Returns: The last non-empty AI text, or ''.
+        Returns: The latest non-empty Progress Coach text, or ''.
         Raises: None.
     """
     from langchain_core.messages import AIMessage
     for msg in reversed(messages):
-        if isinstance(msg, AIMessage) and msg.content:
-            return msg.content
+        if isinstance(msg, AIMessage) and msg.name == "progress_coach":
+            text = message_text(msg)
+            if text.strip():
+                return text
     return ""
 
 
@@ -381,7 +386,7 @@ def screen_goal_input():
     st.markdown(
         "Enter a learning goal and the system will build a personalised "
         "study plan, explain each topic using your notes, and quiz you "
-        "as you go, all running locally with Ollama."
+        "as you go using your configured hosted model."
     )
 
     with st.form("goal_form"):
@@ -535,8 +540,12 @@ def screen_quizzing():
             user_answer = answer.strip() or "(no answer provided)"
             expected = q.get("expected_answer", "")
 
-            with st.spinner("Grading your answer..."):
-                grade = grade_answer(question_text, expected, user_answer)
+            try:
+                with st.spinner("Grading your answer..."):
+                    grade = grade_answer(question_text, expected, user_answer)
+            except GradingUnavailableError as error:
+                st.error(str(error))
+                return
 
             graded_q = QuizQuestion(
                 question=question_text,

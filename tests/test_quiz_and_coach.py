@@ -9,7 +9,7 @@ Tests validate:
   - Progress Coach routing logic
   - State updates after coaching
 
-No Ollama required, all LLM calls are tested via their
+All LLM calls are tested via their
 parsing functions, not the full inference loop.
 
 Run: python -m pytest tests/test_quiz_and_coach.py -v
@@ -29,7 +29,9 @@ from graph.state import (
     get_latest_quiz_result,
     session_is_complete,
 )
-from agents.quiz_generator import generate_questions, grade_answer
+from langchain_core.messages import AIMessage
+
+from agents.quiz_generator import GradingUnavailableError, generate_questions, grade_answer
 from agents.progress_coach import progress_coach_node, PASS_THRESHOLD
 from graph.workflow import route_after_coach
 
@@ -52,39 +54,39 @@ class TestGenerateQuestions:
         ]
         return json.dumps({"questions": questions})
 
-    @patch("agents.quiz_generator.ChatOllama")
-    def test_returns_questions_from_valid_json(self, mock_ollama):
+    @patch("agents.quiz_generator.create_chat_client")
+    def test_returns_questions_from_valid_json(self, mock_factory):
         """Valid LLM JSON response should return a list of questions."""
         mock_llm = MagicMock()
-        mock_llm.invoke.return_value = MagicMock(content=self._make_valid_json(3))
-        mock_ollama.return_value.bind_tools = MagicMock(return_value=mock_llm)
-        mock_ollama.return_value = mock_llm
+        mock_llm.invoke.return_value = AIMessage(content=[{"type": "text", "text": self._make_valid_json(3)}])
+        mock_factory.return_value.bind_tools = MagicMock(return_value=mock_llm)
+        mock_factory.return_value = mock_llm
 
         result = generate_questions("Closures", "explanation text", n=3)
         assert isinstance(result, list)
         assert len(result) == 3
         assert result[0]["question"] == "Question 0?"
 
-    @patch("agents.quiz_generator.ChatOllama")
-    def test_fallback_on_invalid_json(self, mock_ollama):
+    @patch("agents.quiz_generator.create_chat_client")
+    def test_fallback_on_invalid_json(self, mock_factory):
         """Invalid JSON should return one fallback question, not raise."""
         mock_llm = MagicMock()
-        mock_llm.invoke.return_value = MagicMock(content="this is not json {{{")
-        mock_ollama.return_value = mock_llm
+        mock_llm.invoke.return_value = AIMessage(content="this is not json {{{")
+        mock_factory.return_value = mock_llm
 
         result = generate_questions("Closures", "explanation", n=3)
         assert isinstance(result, list)
         assert len(result) == 1
         assert "Closures" in result[0]["question"]
 
-    @patch("agents.quiz_generator.ChatOllama")
-    def test_fallback_on_missing_questions_key(self, mock_ollama):
+    @patch("agents.quiz_generator.create_chat_client")
+    def test_fallback_on_missing_questions_key(self, mock_factory):
         """JSON without 'questions' key should return fallback."""
         mock_llm = MagicMock()
-        mock_llm.invoke.return_value = MagicMock(
+        mock_llm.invoke.return_value = AIMessage(
             content=json.dumps({"something_else": []})
         )
-        mock_ollama.return_value = mock_llm
+        mock_factory.return_value = mock_llm
 
         result = generate_questions("Topic", "explanation", n=2)
         assert len(result) == 1  # fallback
@@ -93,8 +95,8 @@ class TestGenerateQuestions:
 class TestGradeAnswer:
     """Tests for the grading function."""
 
-    @patch("agents.quiz_generator.ChatOllama")
-    def test_returns_grade_dict_from_valid_json(self, mock_ollama):
+    @patch("agents.quiz_generator.create_chat_client")
+    def test_returns_grade_dict_from_valid_json(self, mock_factory):
         """Valid grading JSON should return dict with expected keys."""
         grade_json = json.dumps({
             "correct": True,
@@ -103,25 +105,33 @@ class TestGradeAnswer:
             "missing_concept": "",
         })
         mock_llm = MagicMock()
-        mock_llm.invoke.return_value = MagicMock(content=grade_json)
-        mock_ollama.return_value = mock_llm
+        mock_llm.invoke.return_value = AIMessage(content=[{"type": "text", "text": grade_json}])
+        mock_factory.return_value = mock_llm
 
         result = grade_answer("What is a closure?", "A function capturing...", "My answer")
         assert result["correct"] is True
         assert result["score"] == 0.85
         assert "feedback" in result
 
-    @patch("agents.quiz_generator.ChatOllama")
-    def test_safe_default_on_invalid_json(self, mock_ollama):
-        """Invalid grading JSON should return safe default, not raise."""
-        mock_llm = MagicMock()
-        mock_llm.invoke.return_value = MagicMock(content="not json")
-        mock_ollama.return_value = mock_llm
+    @patch("agents.quiz_generator.create_chat_client")
+    @pytest.mark.parametrize("content", [
+        "not json",
+        "{}",
+        '{"correct": false, "score": 1.2, "feedback": "Out of range"}',
+        '{"correct": false, "score": NaN, "feedback": "No numeric score"}',
+    ])
+    def test_invalid_model_output_stays_ungraded(self, mock_factory, content):
+        mock_factory.return_value.invoke.return_value = AIMessage(content=content)
 
-        result = grade_answer("Q?", "Expected", "Student answer")
-        assert "correct" in result
-        assert "score" in result
-        assert result["score"] == 0.0
+        with pytest.raises(GradingUnavailableError, match="valid grade"):
+            grade_answer("Q?", "Expected", "Student answer")
+
+    @patch("agents.quiz_generator.create_chat_client")
+    def test_connection_failure_stays_ungraded(self, mock_factory):
+        mock_factory.return_value.invoke.side_effect = ConnectionError("Connection failed")
+
+        with pytest.raises(GradingUnavailableError, match="unavailable"):
+            grade_answer("Q?", "Expected", "Student answer")
 
 
 # ─────────────────────────────────────────────────────────────────────────────

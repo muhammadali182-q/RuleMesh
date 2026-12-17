@@ -44,7 +44,7 @@ Assignment 2 adds an ANTLR grammar and Python evaluator for 13 editable roadmap 
 | Orchestration | LangGraph | Stateful agent graph with checkpointing |
 | Tool integration | MCP | Standardised agent-to-tool protocol |
 | Agent coordination | A2A | Cross-framework agent-to-agent protocol |
-| Local inference | Ollama | LLM serving at localhost:11434 |
+| Hosted inference | Native Gemini or OpenAI-compatible Chat Completions | Shared model configuration for agents and DeepEval |
 | Cross-framework | CrewAI | Study Buddy agent (called via A2A) |
 | Observability | Langfuse | Full trace of every agent and LLM call |
 | Evaluation | DeepEval | LLM-as-judge quality metrics |
@@ -58,41 +58,30 @@ ready workflow FSM, policy DFA, and telemetry-processing diagrams.
 
 ## Requirements
 
-- Python 3.11+
-- [Ollama](https://ollama.com) installed and running
-- Docker Desktop (for Langfuse observability, optional)
-- 16 GB RAM minimum, 32 GB recommended
-- 8 GB VRAM for `qwen2.5:7b` | 24 GB VRAM for `qwen2.5-coder:32b`
+- Python 3.12 (verified)
+- A hosted API key and network access for interactive use or live evaluations
+- Docker (optional, for local Langfuse observability)
 
 ---
 
 ## Quick start
 
 ```bash
-# 1. Set up from the repository root
+# From the repository root
 python3.12 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt 'sentry-sdk<3'
 
-# 2. Pull your model (choose based on VRAM)
-ollama pull qwen2.5:7b          # 8 GB VRAM
-ollama pull qwen2.5-coder:32b   # 24 GB VRAM
+# Keep your existing local configuration if present.
+test -e .env || cp .env.example .env
+# Set LLM_API_KEY locally. The example uses native Gemini.
 
-# 3. Make sure Ollama is running
-ollama serve                    # in a separate terminal
-# On macOS: start the Ollama app instead
-
-# 4. Configure
-cp .env.example .env
-# Edit .env: set OLLAMA_MODEL to match what you pulled
-
-# 5. Run
 python main.py
 ```
 
 On Windows, activate the virtual environment with `.venv\Scripts\activate` instead of `source .venv/bin/activate`.
 
-For the full system with A2A services and observability, see [Running all services](#running-all-services).
+See [Hosted LLM provider configuration](#hosted-llm-provider-configuration) to select a different endpoint and model. For A2A services and observability, see [Running all services](#running-all-services).
 
 ---
 
@@ -118,6 +107,8 @@ rulemesh/
 │   │   └── a2a_client.py
 │   ├── crewai_agent/
 │   │   └── study_buddy.py      # CrewAI agent served via A2A
+│   ├── llm/                    # Shared hosted provider configuration and adapters
+│   ├── llm/                    # Shared provider settings and adapters
 │   ├── observability/
 │   │   └── langfuse_setup.py   # Langfuse callback handler
 │   ├── sc_core/                # Immutable ADTs and concurrent zone simulation
@@ -200,7 +191,7 @@ export DEEPEVAL_TELEMETRY_OPT_OUT=YES
 .venv/bin/python -m pytest -q
 ```
 
-The Sentry constraint keeps DeepEval's pytest plugin compatible with the telemetry option it uses at startup. These commands run without Ollama. To use the app interactively, start Ollama and configure the model as described in [Quick start](#quick-start), then run `.venv/bin/python main.py`.
+The Sentry constraint keeps DeepEval's pytest plugin compatible with the telemetry option it uses at startup. The offline tests use mocked inference and require no API key. For interactive use, configure a hosted provider as described in [Quick start](#quick-start).
 
 ### Verification
 
@@ -253,9 +244,11 @@ Add your API keys to `.env` (from the Langfuse project settings), then run as no
 # Fast unit tests, run during development
 pytest tests/ -m "not eval" -v
 
-# Quality evaluation tests, run before releases (requires Ollama)
+# Opt-in live evaluations. These call the configured API and use quota.
 pytest tests/test_eval.py -v -s -m eval
 ```
+
+To limit usage, pass a specific evaluation node ID or add `-k` to select one test. The agents and DeepEval judge use the same hosted provider settings.
 
 ---
 
@@ -267,14 +260,12 @@ Replace or add Markdown files in `study_materials/sample_notes/`. The Explainer 
 
 ## Configuration reference
 
-Copy `.env.example` to `.env` and adjust the settings for your local setup.
+If you do not have a local `.env`, copy `.env.example`. Keep your API key in the local file or process environment.
 The Langfuse keys are optional; leave them blank to run without tracing.
 Do not commit real credentials.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `OLLAMA_MODEL` | `qwen2.5:7b` | Model for all agents |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama server URL |
 | `CHECKPOINT_DB` | `data/checkpoints.db` | SQLite path for checkpoints |
 | `NOTES_PATH` | `study_materials/sample_notes` | Directory read by the filesystem MCP server |
 | `QUIZ_SERVICE_URL` | `http://localhost:9001` | Quiz A2A service URL |
@@ -286,6 +277,128 @@ Do not commit real credentials.
 | `LANGFUSE_HOST` | `http://localhost:3000` | Langfuse server URL |
 
 See [.env.example](.env.example) for the complete local configuration template.
+
+### Hosted LLM provider configuration
+
+The shared factory loads these settings when `create_chat_client()` is called.
+Process environment variables take precedence over the repository's `.env`.
+The CLI, Streamlit, both A2A services, and DeepEval use these same settings.
+
+| Variable | Effect |
+|---|---|
+| `LLM_PROVIDER` | `gemini` selects the native Gemini adapter. `openai_compatible` selects the generic Chat Completions adapter and is the default when the variable is absent. |
+| `LLM_MODEL` | Exact model ID for the selected provider. |
+| `LLM_API_KEY` | API key for that provider. Set it locally in `.env` or the process environment. |
+| `LLM_BASE_URL` | Required for `openai_compatible`. Leave it unset or blank for `gemini`, which uses the Gemini Developer API. |
+
+Use one of these configurations and fill in the key for that provider.
+
+**Native Gemini**
+
+```dotenv
+LLM_PROVIDER=gemini
+LLM_API_KEY=
+LLM_MODEL=gemini-3.5-flash-lite
+```
+
+Remove any previous `LLM_BASE_URL` from `.env` and the process environment,
+or set it to an empty value. Native Gemini uses
+`https://generativelanguage.googleapis.com` through the Google SDK. Leave
+`GOOGLE_GENAI_USE_VERTEXAI` unset for this configuration.
+
+**Groq**
+
+```dotenv
+LLM_PROVIDER=openai_compatible
+LLM_BASE_URL=https://api.groq.com/openai/v1
+LLM_API_KEY=
+LLM_MODEL=openai/gpt-oss-20b
+```
+
+**OpenAI**
+
+```dotenv
+LLM_PROVIDER=openai_compatible
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_API_KEY=
+LLM_MODEL=<supported-model>
+```
+
+**OpenRouter**
+
+```dotenv
+LLM_PROVIDER=openai_compatible
+LLM_BASE_URL=https://openrouter.ai/api/v1
+LLM_API_KEY=
+LLM_MODEL=<supported-model>
+```
+
+Replace `<supported-model>` with a provider model ID. Verify text output,
+JSON Object Mode, and the tool-result round trip for your endpoint and model.
+Groq documents one tool call at a time for GPT-OSS 20B. Leave temperature
+unset when the selected model restricts sampling parameters.
+[Groq tool support](https://console.groq.com/docs/tool-use/overview)
+
+### Hosted LLM client smoke test
+
+Run this from the repository root with the project dependencies installed
+and one hosted provider configured. It makes four requests and verifies
+the JSON value as well as its syntax.
+
+```bash
+PYTHONPATH=src python - <<'PY'
+import json
+
+from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.tools import tool
+from llm.client import create_chat_client, message_text
+
+chat = create_chat_client()
+assert message_text(chat.invoke("In one short sentence, what is a closure?")).strip()
+
+json_chat = create_chat_client(json_mode=True)
+json_prompt = (
+    'The study topic is closures. Return exactly one JSON object with one property named '
+    '"topic". Its value must be the lowercase string "closures". Do not include any other '
+    'properties, commentary, or Markdown.'
+)
+assert json.loads(message_text(json_chat.invoke(json_prompt))) == {"topic": "closures"}
+
+
+@tool
+def lookup_topic(topic: str) -> str:
+    """Return the catalog reference for a study topic."""
+    if topic.lower() != "closures":
+        raise ValueError("Unexpected topic")
+    return "RM-7259"
+
+
+prompt = HumanMessage(
+    "Use lookup_topic to look up closures. Then reply only with the returned catalog reference."
+)
+assistant = chat.bind_tools([lookup_topic], tool_choice="lookup_topic").invoke([prompt])
+assert len(assistant.tool_calls) == 1 and assistant.tool_calls[0]["name"] == "lookup_topic"
+result = lookup_topic.invoke(assistant.tool_calls[0])
+assert isinstance(result, ToolMessage)
+assert result.content == "RM-7259"
+reply = chat.bind_tools([lookup_topic], tool_choice="none").invoke([prompt, assistant, result])
+assert "RM-7259" in message_text(reply)
+print("Text, JSON object output, and the tool round trip passed.")
+PY
+```
+
+Keep the original `AIMessage` in the conversation when returning a tool
+result. It carries Gemini's thought signature. Use `message_text()` when
+you need to read the text from a string response or structured content blocks.
+[Gemini thought signatures](https://ai.google.dev/gemini-api/docs/thought-signatures)
+
+The shared CrewAI adapter preserves the original Gemini tool-call parts in
+follow-up requests and redacts credentials before exposing provider errors.
+For generic endpoints it preserves model IDs such as `openai/gpt-oss-20b`.
+
+If a grade is unavailable, Streamlit keeps the current answer available for
+resubmission. The CLI reports that the quiz was not recorded, and the
+A2A service returns a grading error without a quiz score.
 
 ---
 
@@ -316,7 +429,7 @@ RuleMesh is built on the open-source
 [freecodecamp-multi-agent-ai-system](https://github.com/sandeepmb/freecodecamp-multi-agent-ai-system)
 by **Sandeep Bharadwaj Mannapur**, the companion code for his freeCodeCamp handbook
 *How to Build a Local Multi-Agent AI System with LangGraph, MCP, and A2A*.
-The base architecture (LangGraph, MCP, A2A, Ollama) comes from his work. The SC rules layer and related changes are our additions.
+His work provided the LangGraph, MCP, and A2A foundation. RuleMesh adds the SC rules layer and shared hosted inference.
 
 ## License
 
